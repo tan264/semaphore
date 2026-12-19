@@ -66,6 +66,18 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Export Docker image tar.gz for offline deployment
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          IMAGE="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          ARCHIVE="semaphore-custom-${TAG}-linux-amd64.tar.gz"
+          docker pull "${IMAGE}:${TAG}"
+          docker save "${IMAGE}:${TAG}" | gzip -6 > "${ARCHIVE}"
+          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -79,8 +91,16 @@ jobs:
 
           \`\`\`bash
           docker pull ${IMAGE}:${TAG}
-          # or latest:
+          # hoặc bản mới nhất:
           docker pull ${IMAGE}:latest
+          \`\`\`
+
+          ### Offline Installation (File đính kèm)
+
+          Tải file \`${ARCHIVE}\` bên dưới và nạp trực tiếp (Docker hỗ trợ \`docker load\` thẳng từ \`.tar.gz\`, không cần giải nén):
+
+          \`\`\`bash
+          docker load -i ${ARCHIVE}
           \`\`\`
 
           - **Platform**: \`linux/amd64\`
@@ -89,10 +109,14 @@ jobs:
           EOF
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --notes-file release-notes.md
+            gh release edit "${TAG}" --latest --notes-file release-notes.md
+            gh release upload "${TAG}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber
           else
             gh release create "${TAG}" \
+              "${ARCHIVE}" \
+              "${ARCHIVE}.sha256" \
               --title "Semaphore Custom ${TAG}" \
+              --latest \
               --notes-file release-notes.md \
               --generate-notes
           fi

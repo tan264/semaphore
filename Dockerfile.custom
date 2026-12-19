@@ -70,7 +70,7 @@ RUN apk add --no-cache -U \
     mkdir -p /tmp/semaphore /etc/semaphore /var/lib/semaphore /opt/semaphore /etc/ssh/ssh_config.d && \
     printf 'Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n' > /etc/ssh/ssh_config.d/semaphore.conf && \
     chown -R semaphore:0 /tmp/semaphore /etc/semaphore /var/lib/semaphore /opt/semaphore && \
-    find /usr/lib/python* -iname __pycache__ -exec rm -rf {} +
+    find /usr/lib/python* -depth -type d -iname __pycache__ -exec rm -rf {} +
 
 # Install Ansible venv BEFORE copying Go binary so code edits never bust this cache
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -79,7 +79,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m venv ${ANSIBLE_VENV_PATH} --system-site-packages && \
     ${ANSIBLE_VENV_PATH}/bin/pip install --upgrade pip ansible==${ANSIBLE_VERSION} requests pywinrm passlib paramiko && \
     apk del python3-dev build-base openssl-dev libffi-dev cargo && \
-    find ${ANSIBLE_VENV_PATH} -iname __pycache__ -exec rm -rf {} + && \
+    find ${ANSIBLE_VENV_PATH} -depth -type d -iname __pycache__ -exec rm -rf {} + && \
     chown -R semaphore:0 /opt/semaphore
 
 # Copy static config/wrapper directly from context (no dependency on builder stage)
