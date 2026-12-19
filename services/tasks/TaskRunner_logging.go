@@ -28,6 +28,8 @@ func (t *TaskRunner) Logf(format string, a ...any) {
 }
 
 func (t *TaskRunner) LogWithTime(now time.Time, msg string) {
+	msg = t.redactLog(msg)
+
 	t.sendToWs(now, msg)
 
 	t.pool.logger <- logRecord{

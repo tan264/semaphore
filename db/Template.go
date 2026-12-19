@@ -267,6 +267,10 @@ type AnsibleTemplateParams struct {
 	// for tasks launched from this template.
 	HideDiff bool `json:"hide_diff"`
 
+	// AllowEphemeralHosts lets users supply per-run target hosts and credentials
+	// (manual table or CSV) at task launch without persisting them to the DB.
+	AllowEphemeralHosts bool `json:"allow_ephemeral_hosts,omitempty"`
+
 	// GalaxyRoleArgs and GalaxyCollectionArgs are appended to the
 	// `ansible-galaxy role install` and `ansible-galaxy collection install`
 	// commands. They are separate because the two subcommands accept different
@@ -439,6 +443,20 @@ func (tpl *Template) CanOverrideInventory() (ok bool, err error) {
 	return
 }
 
+func (tpl *Template) CanUseEphemeralHosts() (ok bool, err error) {
+	switch tpl.App {
+	case AppAnsible, "":
+		var params AnsibleTemplateParams
+		err = tpl.FillParams(&params)
+		if err != nil {
+			return
+		}
+		ok = params.AllowEphemeralHosts
+	}
+
+	return
+}
+
 func (tpl *Template) Validate() error {
 	if tpl.RunnerTag != nil && *tpl.RunnerTag == "" {
 		return common_errors.NewValidationError("template runner tag can not be empty")
@@ -456,13 +474,12 @@ func (tpl *Template) Validate() error {
 
 	switch tpl.App {
 	case AppAnsible:
-		if tpl.InventoryID == nil {
-			return common_errors.NewValidationError("template inventory can not be empty")
-		}
-
 		var params AnsibleTemplateParams
 		if err := tpl.FillParams(&params); err != nil {
 			return common_errors.NewValidationError("invalid task params: " + err.Error())
+		}
+		if tpl.InventoryID == nil && !params.AllowEphemeralHosts {
+			return common_errors.NewValidationError("template inventory can not be empty")
 		}
 		if err := params.ValidateGalaxyArgs(); err != nil {
 			return err

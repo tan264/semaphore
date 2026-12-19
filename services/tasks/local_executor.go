@@ -79,6 +79,12 @@ type LocalExecutor struct {
 	secretVaultID       string
 	secretVaultPassword string
 
+	// ephemeralHosts holds per-run bulk host credentials loaded from RAM-only
+	// store; ephemeralInventoryPath is the temporary 0600 YAML file on /dev/shm
+	// (secure-wiped and removed in Cleanup).
+	ephemeralHosts         []ephemeralHostEntry
+	ephemeralInventoryPath string
+
 	// Prepared state — populated by Prepare(), consumed by Run(). Lifted out of Run()
 	// local variables so the lifecycle phases (Prepare / underlying App.Run / Cleanup)
 	// can be invoked independently by callers that want phased execution (e.g. the
@@ -502,7 +508,7 @@ func (t *LocalExecutor) getPlaybookArgs(username string, incomingVersion *string
 		args = append(args, "--ssh-common-args", sshArgs)
 	}
 
-	if t.Inventory.SSHKeyID != nil {
+	if t.ephemeralInventoryPath == "" && t.Inventory.SSHKeyID != nil {
 		switch t.Inventory.SSHKey.Type {
 		case db.AccessKeySSH:
 			if t.sshKeyInstallation.Login != "" {
@@ -523,7 +529,7 @@ func (t *LocalExecutor) getPlaybookArgs(username string, incomingVersion *string
 		}
 	}
 
-	if t.Inventory.BecomeKeyID != nil {
+	if t.ephemeralInventoryPath == "" && t.Inventory.BecomeKeyID != nil {
 		switch t.Inventory.BecomeKey.Type {
 		case db.AccessKeyLoginPassword:
 			if t.becomeKeyInstallation.Login != "" {
@@ -692,6 +698,10 @@ func (t *LocalExecutor) resolvePlaybookFile() string {
 }
 
 func (t *LocalExecutor) resolveInventoryFile() (string, error) {
+	if t.ephemeralInventoryPath != "" {
+		return t.ephemeralInventoryPath, nil
+	}
+
 	switch t.Inventory.Type {
 	case db.InventoryFile:
 		// Inventories stored before the path was validated are rejected here.
@@ -1157,6 +1167,10 @@ func (t *LocalExecutor) Cleanup() {
 	t.destroyKeys()
 	t.destroyInventoryFile()
 	t.destroyExtraVarsFiles()
+	if len(t.ephemeralHosts) > 0 {
+		zeroEphemeralHostEntries(t.ephemeralHosts)
+		t.ephemeralHosts = nil
+	}
 	if t.outputsCapture != nil {
 		t.outputsCapture.Close()
 	}

@@ -1,6 +1,7 @@
 <template>
   <EditDialog
     v-model="dialog"
+    :max-width="allowEphemeralHosts ? 960 : 400"
     :save-button-text="$t(TEMPLATE_TYPE_ACTION_TITLES[template?.type || ''])"
     :title="$t('newTask')"
     @save="closeDialog"
@@ -66,6 +67,10 @@ export default {
   },
 
   computed: {
+    allowEphemeralHosts() {
+      return this.template?.app === 'ansible' && !!this.template?.task_params?.allow_ephemeral_hosts;
+    },
+
     templateTitle() {
       let res = this.template?.name || '';
       if (res.length > 16) {

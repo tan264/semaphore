@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/semaphoreui/semaphore/pkg/common_errors"
 	"github.com/semaphoreui/semaphore/pkg/debuglog"
 	"github.com/semaphoreui/semaphore/pkg/jwt"
 	"github.com/semaphoreui/semaphore/pkg/metrics"
@@ -101,6 +102,11 @@ type TaskPool struct {
 	// a lock is flagged by go vet (copylocks).
 	stop chan struct{}
 
+	// ephemeralHosts holds per-run bulk host credentials strictly in RAM
+	// keyed by task ID. Stored as a pointer because TaskPool is returned by
+	// value from CreateTaskPool (avoids copying sync.Map).
+	ephemeralHosts *ephemeralHostStore
+
 	// reconcileDone is closed by runnerTasksReconcileLoop when it exits, so Stop
 	// can block until the loop has actually finished reading shared state (e.g.
 	// util.Config). It is never closed if Run was not started, so Stop must only
@@ -133,12 +139,20 @@ func CreateTaskPool(
 		signer:                 signer,
 		metrics:                appMetrics,
 		repoLock:               &KeyLock{},
+		ephemeralHosts:         &ephemeralHostStore{},
 		stop:                   make(chan struct{}),
 		reconcileDone:          make(chan struct{}),
 	}
 	// attempt to start HA state store (no-op for memory)
 	_ = p.state.Start(p.hydrateTaskRunner)
 	return p
+}
+
+func (p *TaskPool) ephemeralStore() *ephemeralHostStore {
+	if p == nil {
+		return nil
+	}
+	return p.ephemeralHosts
 }
 
 // StateStore returns the pluggable task state backend. Used by the Cluster
@@ -815,6 +829,9 @@ func (p *TaskPool) stopTaskRunner(t *TaskRunner, forceStop bool) {
 	if forceStop && t.job != nil && t.job.Async() && t.Task.Status.IsFinished() {
 		go p.FinalizeRemoteTask(t, nil)
 	}
+	if store := p.ephemeralStore(); store != nil {
+		store.Delete(t.Task.ID)
+	}
 }
 
 // stopLocalTask force-stops a task in response to a cross-node stop broadcast
@@ -824,6 +841,9 @@ func (p *TaskPool) stopTaskRunner(t *TaskRunner, forceStop bool) {
 func (p *TaskPool) stopLocalTask(taskID int) {
 	for _, t := range p.state.QueueRange() {
 		if t != nil && t.Task.ID == taskID && t.Task.Status == task_logger.TaskWaitingStatus {
+			if store := p.ephemeralStore(); store != nil {
+				store.Delete(taskID)
+			}
 			t.SetStatus(task_logger.TaskStoppedStatus)
 			p.state.DequeueByID(taskID)
 			return
@@ -1256,9 +1276,33 @@ func (p *TaskPool) AddTaskFrom(
 	taskObj.ProjectID = projectID
 	extraSecretVars := taskObj.Secret
 	taskObj.Secret = ""
+	ephemeralHosts := taskObj.EphemeralHosts
+	taskObj.EphemeralHosts = nil
 
 	tpl, err := p.store.GetTemplate(projectID, taskObj.TemplateID)
 	if err != nil {
+		return
+	}
+
+	if len(ephemeralHosts) > 0 {
+		allowEphemeral, eErr := tpl.CanUseEphemeralHosts()
+		if eErr != nil {
+			err = eErr
+			return
+		}
+		if tpl.App != db.AppAnsible || !allowEphemeral {
+			err = common_errors.NewValidationError("ephemeral_hosts is not enabled for this template")
+			return
+		}
+		if util.Config.IsUseRemoteRunner() || tpl.RunnerTag != nil {
+			err = common_errors.NewValidationError("ephemeral_hosts is only supported with the local executor")
+			return
+		}
+		if err = db.ValidateEphemeralHosts(ephemeralHosts); err != nil {
+			return
+		}
+	} else if tpl.App == db.AppAnsible && tpl.InventoryID == nil && taskObj.InventoryID == nil {
+		err = common_errors.NewValidationError("ephemeral_hosts is required when template has no inventory")
 		return
 	}
 
@@ -1334,7 +1378,7 @@ func (p *TaskPool) AddTaskFrom(
 
 	if util.Config.IsUseRemoteRunner() ||
 		taskRunner.Template.RunnerTag != nil ||
-		taskRunner.Inventory.RunnerTag != nil {
+		(len(ephemeralHosts) == 0 && taskRunner.Inventory.RunnerTag != nil) {
 
 		tag := taskRunner.Template.RunnerTag
 		if tag == nil {
@@ -1367,6 +1411,15 @@ func (p *TaskPool) AddTaskFrom(
 			HostConfigs:      taskRunner.HostConfigs,
 			OutputsCollector: p.outputsCollector,
 		}
+	}
+
+	if len(ephemeralHosts) > 0 {
+		if p.ephemeralHosts == nil {
+			p.ephemeralHosts = &ephemeralHostStore{}
+		}
+		p.ephemeralHosts.Put(newTask.ID, ephemeralHosts)
+		taskRunner.SetSecretReplacer(buildSecretReplacer(ephemeralHosts))
+		clear(ephemeralHosts)
 	}
 
 	taskRunner.job = job

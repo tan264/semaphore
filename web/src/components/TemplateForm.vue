@@ -295,7 +295,12 @@
           item-text="name"
           outlined
           dense
-          required
+          :clearable="!!(item.task_params && item.task_params.allow_ephemeral_hosts)"
+          :required="!(item.task_params && item.task_params.allow_ephemeral_hosts)"
+          :hint="item.task_params && item.task_params.allow_ephemeral_hosts
+            ? 'Optional when Ephemeral Bulk Hosts is enabled'
+            : ''"
+          :persistent-hint="!!(item.task_params && item.task_params.allow_ephemeral_hosts)"
           :disabled="formSaving"
           v-if="canRead && needField('inventory')"
         ></v-autocomplete>
@@ -622,6 +627,13 @@
             :label="$t('allowDebug')"
             v-model="item.task_params.allow_debug"
             v-if="needField('allow_debug')"
+          />
+
+          <v-checkbox
+            class="mt-0"
+            label="Allow Ephemeral Bulk Hosts (Manual / CSV)"
+            v-model="item.task_params.allow_ephemeral_hosts"
+            v-if="app === 'ansible'"
           />
 
           <v-checkbox

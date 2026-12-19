@@ -12,6 +12,20 @@ import (
 )
 
 func (t *LocalExecutor) installInventory() (err error) {
+	if len(t.ephemeralHosts) > 0 {
+		dir, isTmpfs := ephemeralInventoryDir()
+		if !isTmpfs {
+			log.WithField("task_id", t.Task.ID).Warn("/dev/shm unavailable; falling back to OS temp dir for ephemeral inventory")
+		}
+		path, wErr := writeEphemeralInventoryFile(dir, t.Task.ID, t.ephemeralHosts)
+		if wErr != nil {
+			return wErr
+		}
+		t.ephemeralInventoryPath = path
+		t.Log("Using ephemeral bulk hosts inventory (" + strconv.Itoa(len(t.ephemeralHosts)) + " host(s))")
+		return nil
+	}
+
 	if t.Inventory.SSHKeyID != nil {
 		t.sshKeyInstallation, err = t.KeyInstaller.Install(t.Inventory.SSHKey, db.AccessKeyRoleAnsibleUser, t.Logger)
 		if err != nil {
@@ -117,6 +131,17 @@ func (t *LocalExecutor) installStaticInventory() error {
 }
 
 func (t *LocalExecutor) destroyInventoryFile() {
+	if t.ephemeralInventoryPath != "" {
+		if err := secureRemoveFile(t.ephemeralInventoryPath); err != nil {
+			log.WithError(err).WithFields(log.Fields{
+				"context": "task_running",
+				"task_id": t.Task.ID,
+			}).Warn("failed to remove ephemeral inventory file")
+		}
+		t.ephemeralInventoryPath = ""
+		return
+	}
+
 	if !t.Inventory.Type.IsStatic() {
 		return
 	}

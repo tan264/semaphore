@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/semaphoreui/semaphore/db_lib"
@@ -77,6 +78,11 @@ type TaskRunner struct {
 	// For example, terraform task require an alias for run.
 	Alias string
 
+	// secretReplacer masks per-run ephemeral credentials in all log output
+	// before it reaches WebSocket clients or the database.
+	secretReplacerMu sync.RWMutex
+	secretReplacer   *strings.Replacer
+
 	// dispatching is true while this process owns a live goroutine that is
 	// dispatching/running the task (set in runTask). A TaskRunner restored from
 	// Redis after a node restart (getOrHydrate / RedisTaskStateStore.Start) is an
@@ -84,6 +90,22 @@ type TaskRunner struct {
 	// reconciler uses it to tell a task it is actively dispatching from a stale
 	// "starting" task whose dispatch goroutine died with a previous process.
 	dispatching atomic.Bool
+}
+
+func (t *TaskRunner) SetSecretReplacer(r *strings.Replacer) {
+	t.secretReplacerMu.Lock()
+	t.secretReplacer = r
+	t.secretReplacerMu.Unlock()
+}
+
+func (t *TaskRunner) redactLog(msg string) string {
+	t.secretReplacerMu.RLock()
+	r := t.secretReplacer
+	t.secretReplacerMu.RUnlock()
+	if r == nil || msg == "" {
+		return msg
+	}
+	return r.Replace(msg)
 }
 
 // isDispatching reports whether this process has a live goroutine
@@ -280,6 +302,9 @@ func (t *TaskRunner) run() {
 		}
 
 		localJob.Secret = secret
+		if store := t.pool.ephemeralStore(); store != nil {
+			localJob.ephemeralHosts = store.Take(t.Task.ID)
+		}
 
 		if t.pool.signer != nil && t.Template.JWTParams != nil && t.Template.JWTParams.Enabled {
 			ttl, terr := t.Template.JWTParams.ParsedTTL()
@@ -417,6 +442,10 @@ func (t *TaskRunner) finishRun(actor audit.Actor) {
 			log.WithError(err).WithField("task_id", t.Task.ID).Warn("failed to delete task survey secrets")
 		}
 	}
+	if store := t.pool.ephemeralStore(); store != nil {
+		store.Delete(t.Task.ID)
+	}
+	t.SetSecretReplacer(nil)
 
 	t.createTaskEvent()
 	t.recordComplete(actor)

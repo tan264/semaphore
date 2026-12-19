@@ -169,6 +169,13 @@
       style="margin-bottom: 16px; margin-top: 4px;"
     ></v-skeleton-loader>
 
+    <EphemeralHostsInput
+      v-if="allowEphemeralHosts"
+      v-model="ephemeralHosts"
+      :required="ephemeralHostsRequired"
+      :disabled="formSaving"
+    />
+
     <TaskParamsAnsibleForm
       v-if="template.app === 'ansible'"
       v-model="item.params"
@@ -201,6 +208,11 @@ import ArgsPicker from '@/components/ArgsPicker.vue';
 import AppFieldsMixin from '@/components/AppFieldsMixin';
 import TaskParamsAnsibleForm from '@/components/TaskParamsAnsibleForm.vue';
 import TaskParamsTerraformForm from '@/components/TaskParamsTerraformForm.vue';
+import EphemeralHostsInput from '@/components/EphemeralHostsInput.vue';
+import {
+  createEmptyHostRow,
+  validateEphemeralHosts,
+} from '@/lib/ephemeralHostsUtils';
 
 export default {
   mixins: [ItemFormBase, AppFieldsMixin],
@@ -215,6 +227,7 @@ export default {
   components: {
     TaskParamsAnsibleForm,
     TaskParamsTerraformForm,
+    EphemeralHostsInput,
     ArgsPicker,
   },
 
@@ -234,12 +247,25 @@ export default {
       },
       inventory: null,
       repository: null,
+      ephemeralHosts: [createEmptyHostRow()],
     };
+  },
+
+  beforeDestroy() {
+    this.clearEphemeralHosts();
   },
 
   computed: {
     needInventory() {
       return this.canRead && this.needField('inventory') && this.template.task_params?.allow_override_inventory;
+    },
+
+    allowEphemeralHosts() {
+      return this.template?.app === 'ansible' && !!this.template?.task_params?.allow_ephemeral_hosts;
+    },
+
+    ephemeralHostsRequired() {
+      return this.allowEphemeralHosts && !this.template?.inventory_id && !this.item?.inventory_id;
     },
 
     // A monorepo is shared by every template on the repository's own branch, so
@@ -368,9 +394,40 @@ export default {
       return this.item != null && this.template != null;
     },
 
+    clearEphemeralHosts() {
+      this.ephemeralHosts = [createEmptyHostRow()];
+      if (this.item && this.item.ephemeral_hosts) {
+        delete this.item.ephemeral_hosts;
+      }
+    },
+
     beforeSave() {
       this.item.environment = JSON.stringify(this.editedEnvironment);
       this.item.secret = JSON.stringify(this.editedSecretEnvironment);
+
+      if (this.allowEphemeralHosts) {
+        const result = validateEphemeralHosts(this.ephemeralHosts, {
+          required: this.ephemeralHostsRequired,
+        });
+        if (!result.valid) {
+          throw new Error(result.errors.join('; '));
+        }
+        if (result.payload.length > 0) {
+          this.item.ephemeral_hosts = result.payload;
+        } else {
+          delete this.item.ephemeral_hosts;
+        }
+      } else {
+        delete this.item.ephemeral_hosts;
+      }
+    },
+
+    afterSave() {
+      this.clearEphemeralHosts();
+    },
+
+    afterReset() {
+      this.clearEphemeralHosts();
     },
 
     refreshItem() {

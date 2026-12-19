@@ -58,8 +58,9 @@ type Task struct {
 
 	// override variables
 	Playbook    string  `db:"playbook" json:"playbook"`
-	Environment string  `db:"environment" json:"environment,omitempty"`
-	Secret      string  `db:"-" json:"secret,omitempty"`
+	Environment    string          `db:"environment" json:"environment,omitempty"`
+	Secret         string          `db:"-" json:"secret,omitempty"`
+	EphemeralHosts []EphemeralHost `db:"-" json:"ephemeral_hosts,omitempty"`
 	Arguments   *string `db:"arguments" json:"arguments,omitempty"`
 	GitBranch   *string `db:"git_branch" json:"git_branch,omitempty"`
 
