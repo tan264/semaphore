@@ -1,2 +1,15 @@
 web/node_modules/
 vendor/
+bin/
+.git/
+.github/
+.claude/
+.devcontainer/
+.dredd/
+.vscode/
+AGENTS/
+docs/
+examples/
+api/public/*
+!api/public/.gitkeep
+*.md

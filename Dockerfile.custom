@@ -1,76 +1,98 @@
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine3.24 AS builder
+# =============================================================================
+# Stage 1: Build Vue.js Frontend (cached 100% when only Go code changes)
+# =============================================================================
+FROM --platform=$BUILDPLATFORM node:22-alpine AS fe-builder
 
-RUN apk add --no-cache -U \
-    libc-dev curl nodejs npm git gcc zip unzip tar
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
 
-WORKDIR /usr/local
-RUN curl -sL https://taskfile.dev/install.sh | sh
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund
 
-WORKDIR /go/src/semaphore
-COPY . /go/src/semaphore
+# prebuild script copies ../api-docs.yml and vue.config.js outputs to ../api/public
+COPY api-docs.yml /src/api-docs.yml
+COPY web/ ./
 
-RUN --mount=type=cache,target=/go/pkg \
-    go mod download -x
+ARG APP_BUILD_TYPE=""
+RUN VUE_APP_BUILD_TYPE=${APP_BUILD_TYPE} npm run build && \
+    echo > /src/api/public/.gitkeep
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# =============================================================================
+# Stage 2: Test & Build Go Binary (pure Go, CGO_ENABLED=0, no gcc/task needed)
+# =============================================================================
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine3.24 AS be-builder
 
-# Run custom Ephemeral Bulk Hosts unit tests during image build
-RUN --mount=type=cache,target=/go/pkg \
+WORKDIR /src
+
+# Copy module manifests first to preserve go mod download cache across source edits
+COPY go.mod go.sum ./
+COPY pro/go.mod pro/go.sum ./pro/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+
+COPY . .
+
+# Run custom Ephemeral Bulk Hosts unit tests in parallel with fe-builder
+RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     go test -v ./db -run "TestEphemeralHost|TestValidateEphemeralHosts|TestTemplateValidateAllowEphemeralHosts" && \
     go test -v ./services/tasks -run "TestEphemeralHostStore|TestBuildSecretReplacer|TestWriteAndSecureRemoveEphemeralInventoryFile"
 
-RUN --mount=type=cache,target=/go/pkg \
+# Embed compiled frontend assets into api/public for go:embed
+COPY --from=fe-builder /src/api/public ./api/public
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=custom
+ARG COMMIT=local
+
+RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    task deps:image && \
-    task build GOOS=${TARGETOS} GOARCH=${TARGETARCH}
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -tags "netgo" \
+    -ldflags "-s -w -X github.com/semaphoreui/semaphore/util.Ver=${VERSION} -X github.com/semaphoreui/semaphore/util.Commit=${COMMIT}" \
+    -o /src/bin/semaphore ./cli
 
-# NOTE: Terraform / OpenTofu / Terragrunt downloads are intentionally omitted
-# to keep the image lightweight for Ansible-only usage. To re-enable them later,
-# copy the download blocks from deployment/docker/server/Dockerfile.
-
+# =============================================================================
+# Stage 3: Runtime (runs in parallel with Stage 1 & 2, preserves Ansible cache)
+# =============================================================================
 FROM alpine:3.19
 
-ARG TARGETARCH="amd64"
-# ansible==8.7.0 (ansible-core 2.15) is the last release supporting Python 2.7
-# on legacy targets (Oracle Linux 7 / CentOS 7 / RHEL 7) as well as Python 3.x.
+# ansible==8.7.0 (ansible-core 2.15) on Python 3.11 (Alpine 3.19) is the last
+# release supporting Python 2.7 legacy targets (Oracle/CentOS/RHEL 7) and 3.x.
 ARG ANSIBLE_VERSION=8.7.0
 ENV ANSIBLE_VERSION=${ANSIBLE_VERSION}
 ARG ANSIBLE_VENV_PATH=/opt/semaphore/apps/ansible/${ANSIBLE_VERSION}/venv
 
 RUN apk add --no-cache -U \
     bash curl git gnupg openssh-client-default python3 py3-pip rsync sshpass tar tini tzdata unzip wget zip jq ca-certificates && \
-    rm -rf /var/cache/apk/* && \
     adduser -D -u 1001 -G root semaphore && \
-    mkdir -p /tmp/semaphore /etc/semaphore /var/lib/semaphore /opt/semaphore && \
+    mkdir -p /tmp/semaphore /etc/semaphore /var/lib/semaphore /opt/semaphore /etc/ssh/ssh_config.d && \
+    printf 'Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n' > /etc/ssh/ssh_config.d/semaphore.conf && \
     chown -R semaphore:0 /tmp/semaphore /etc/semaphore /var/lib/semaphore /opt/semaphore && \
-    find /usr/lib/python* -iname __pycache__ | xargs rm -rf
+    find /usr/lib/python* -iname __pycache__ -exec rm -rf {} +
 
-RUN echo $'Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null' > /etc/ssh/ssh_config.d/semaphore.conf
-
-COPY --chown=1001:0 ./deployment/docker/server/ansible.cfg /etc/ansible/ansible.cfg
-COPY --from=builder /go/src/semaphore/deployment/docker/server/server-wrapper /usr/local/bin/
-COPY --from=builder /go/src/semaphore/bin/semaphore /usr/local/bin/
-
-RUN chown -R semaphore:0 /usr/local/bin/server-wrapper /usr/local/bin/semaphore && \
-    chmod +x /usr/local/bin/server-wrapper /usr/local/bin/semaphore
-
-WORKDIR /home/semaphore
-
-RUN apk add --no-cache -U python3-dev build-base openssl-dev libffi-dev cargo && \
+# Install Ansible venv BEFORE copying Go binary so code edits never bust this cache
+RUN --mount=type=cache,target=/root/.cache/pip \
+    apk add --no-cache -U python3-dev build-base openssl-dev libffi-dev cargo && \
     mkdir -p ${ANSIBLE_VENV_PATH} && \
     python3 -m venv ${ANSIBLE_VENV_PATH} --system-site-packages && \
-    source ${ANSIBLE_VENV_PATH}/bin/activate && \
-    pip3 install --upgrade pip ansible==${ANSIBLE_VERSION} requests pywinrm passlib paramiko && \
+    ${ANSIBLE_VENV_PATH}/bin/pip install --upgrade pip ansible==${ANSIBLE_VERSION} requests pywinrm passlib paramiko && \
     apk del python3-dev build-base openssl-dev libffi-dev cargo && \
-    rm -rf /var/cache/apk/* && \
-    find ${ANSIBLE_VENV_PATH} -iname __pycache__ | xargs rm -rf && \
+    find ${ANSIBLE_VENV_PATH} -iname __pycache__ -exec rm -rf {} + && \
     chown -R semaphore:0 /opt/semaphore
 
-# Strip Windows CRLF line endings if repo was checked out with core.autocrlf=true
-RUN sed -i 's/\r$//' /usr/local/bin/server-wrapper /etc/ansible/ansible.cfg
+# Copy static config/wrapper directly from context (no dependency on builder stage)
+COPY ./deployment/docker/server/ansible.cfg /etc/ansible/ansible.cfg
+COPY ./deployment/docker/server/server-wrapper /usr/local/bin/server-wrapper
+RUN sed -i 's/\r$//' /usr/local/bin/server-wrapper /etc/ansible/ansible.cfg && \
+    chown semaphore:0 /usr/local/bin/server-wrapper /etc/ansible/ansible.cfg && \
+    chmod 0755 /usr/local/bin/server-wrapper
 
+# Place Go binary in the final layer with direct --chown/--chmod to avoid duplicating it
+COPY --from=be-builder --chown=1001:0 --chmod=0755 /src/bin/semaphore /usr/local/bin/semaphore
+
+WORKDIR /home/semaphore
 USER 1001
 EXPOSE 3000
 
